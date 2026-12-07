@@ -104,6 +104,19 @@ public final class ByteStreams {
    * <p><b>Java 9 users and later:</b> this method should be treated as deprecated; use the
    * equivalent {@link InputStream#transferTo} method instead.
    *
+   * <p>By default, this method allocates a new 8 KiB buffer on every call. If the system property
+   * {@code guava.io.enable_thread_local_reusable_buffers} is {@code "true"} when Guava's I/O
+   * classes are initialized, a platform thread instead reuses one 8 KiB buffer, held through a
+   * {@link java.lang.ref.SoftReference}, but only when {@code from} is exactly a {@link
+   * ByteArrayInputStream}, {@link FileInputStream}, {@link java.util.zip.GZIPInputStream} or a
+   * stream returned by {@link java.util.zip.ZipFile#getInputStream}, and {@code to} is exactly a
+   * {@link ByteArrayOutputStream}, {@link java.io.FileOutputStream}, {@link #nullOutputStream()} or
+   * {@code OutputStream.nullOutputStream()}. Streams of any other class, including subclasses of
+   * those, get a new buffer as before, so the reused buffer is never passed to code outside the JDK
+   * and Guava. The used part of the reused buffer is cleared before this method returns or throws.
+   * Virtual threads, the first call on each thread, and nested calls on the same thread always get
+   * a new buffer.
+   *
    * @param from the input stream to read from
    * @param to the output stream to write to
    * @return the number of bytes copied
@@ -113,6 +126,12 @@ public final class ByteStreams {
   public static long copy(InputStream from, OutputStream to) throws IOException {
     checkNotNull(from);
     checkNotNull(to);
+    if (TransferBuffer.ENABLED && isTrustedSink(to) && TransferBuffer.isTrustedSource(from)) {
+      byte[] reusable = TransferBuffer.tryAcquire();
+      if (reusable != null) {
+        return copyWithReusableBuffer(from, to, reusable);
+      }
+    }
     byte[] buf = createBuffer();
     long total = 0;
     while (true) {
@@ -124,6 +143,37 @@ public final class ByteStreams {
       total += r;
     }
     return total;
+  }
+
+  /**
+   * Same as the allocating path of {@link #copy(InputStream, OutputStream)}, but with a buffer from
+   * {@link TransferBuffer}. Only call this with trusted streams.
+   */
+  private static long copyWithReusableBuffer(InputStream from, OutputStream to, byte[] buf)
+      throws IOException {
+    // How much of buf may hold data. If read throws, it may have written anywhere in buf.
+    int dirty = buf.length;
+    int maxRead = 0;
+    try {
+      long total = 0;
+      while (true) {
+        int r = from.read(buf);
+        if (r == -1) {
+          break;
+        }
+        maxRead = max(maxRead, r);
+        to.write(buf, 0, r);
+        total += r;
+      }
+      dirty = maxRead;
+      return total;
+    } finally {
+      TransferBuffer.release(buf, dirty);
+    }
+  }
+
+  private static boolean isTrustedSink(OutputStream out) {
+    return out == NULL_OUTPUT_STREAM || TransferBuffer.isTrustedSink(out);
   }
 
   /**
