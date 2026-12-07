@@ -338,10 +338,21 @@ public final class ByteStreams {
    * Reads and discards data from the given {@code InputStream} until the end of the stream is
    * reached. Returns the total number of bytes read. Does not close the stream.
    *
+   * <p>Like {@link #copy(InputStream, OutputStream)}, this method reuses a per-thread buffer
+   * instead of allocating one only if the system property {@code
+   * guava.io.enable_thread_local_reusable_buffers} is {@code "true"}, the current thread is a
+   * platform thread, and {@code in} is exactly one of the trusted JDK stream types listed there.
+   *
    * @since 20.0
    */
   @CanIgnoreReturnValue
   public static long exhaust(InputStream in) throws IOException {
+    if (TransferBuffer.ENABLED && TransferBuffer.isTrustedSource(in)) {
+      byte[] reusable = TransferBuffer.tryAcquire();
+      if (reusable != null) {
+        return exhaustWithReusableBuffer(in, reusable);
+      }
+    }
     long total = 0;
     long read;
     byte[] buf = createBuffer();
@@ -349,6 +360,24 @@ public final class ByteStreams {
       total += read;
     }
     return total;
+  }
+
+  /** {@link #exhaust} with a buffer from {@link TransferBuffer}, for trusted streams only. */
+  private static long exhaustWithReusableBuffer(InputStream in, byte[] buf) throws IOException {
+    int dirty = buf.length;
+    int maxRead = 0;
+    try {
+      long total = 0;
+      int read;
+      while ((read = in.read(buf)) != -1) {
+        maxRead = max(maxRead, read);
+        total += read;
+      }
+      dirty = maxRead;
+      return total;
+    } finally {
+      TransferBuffer.release(buf, dirty);
+    }
   }
 
   /**
@@ -1020,6 +1049,14 @@ public final class ByteStreams {
 
   /** Compares the contents of the two {@link InputStream}s for equality. */
   static boolean contentsEqual(InputStream in1, InputStream in2) throws IOException {
+    if (TransferBuffer.ENABLED
+        && TransferBuffer.isTrustedSource(in1)
+        && TransferBuffer.isTrustedSource(in2)) {
+      byte[] reusable = TransferBuffer.tryAcquire();
+      if (reusable != null) {
+        return contentsEqualWithReusableBuffer(in1, in2, reusable);
+      }
+    }
     byte[] buf1 = createBuffer();
     byte[] buf2 = createBuffer();
     while (true) {
@@ -1030,6 +1067,33 @@ public final class ByteStreams {
       } else if (read1 != BUFFER_SIZE) {
         return true;
       }
+    }
+  }
+
+  /**
+   * {@link #contentsEqual} with the first buffer from {@link TransferBuffer}, for trusted streams
+   * only. The second buffer is always new: the per-thread cache holds a single buffer.
+   */
+  private static boolean contentsEqualWithReusableBuffer(
+      InputStream in1, InputStream in2, byte[] buf1) throws IOException {
+    byte[] buf2 = createBuffer();
+    int dirty = buf1.length;
+    int maxRead = 0;
+    try {
+      while (true) {
+        int read1 = read(in1, buf1, 0, BUFFER_SIZE);
+        maxRead = max(maxRead, read1);
+        int read2 = read(in2, buf2, 0, BUFFER_SIZE);
+        if (read1 != read2 || !arraysEqual(buf1, buf2, read1)) {
+          dirty = maxRead;
+          return false;
+        } else if (read1 != BUFFER_SIZE) {
+          dirty = maxRead;
+          return true;
+        }
+      }
+    } finally {
+      TransferBuffer.release(buf1, dirty);
     }
   }
 

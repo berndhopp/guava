@@ -818,7 +818,119 @@ public class ByteStreamsReusableBuffersTest extends TestCase {
     }
   }
 
+  // Tier 1: exhaust and contentEquals
 
+  public void testExhaust_matchesReference_randomSizes() throws IOException {
+    Random random = new Random(11);
+    for (int size : interestingSizes(random)) {
+      byte[] data = randomNonZeroBytes(random, size);
+      assertEquals(size, ByteStreams.exhaust(new ByteArrayInputStream(data)));
+      assertReleasedAndCleared();
+      assertCacheState();
+      assertEquals(
+          size, ByteStreams.exhaust(new GZIPInputStream(new ByteArrayInputStream(gzip(data)))));
+      assertReleasedAndCleared();
+      RecordingInputStream untrusted = new RecordingInputStream(data);
+      assertEquals(size, ByteStreams.exhaust(untrusted));
+      assertFalse(untrusted.seen.contains(TransferBuffer.cachedBufferForTesting()));
+      ByteArrayInputStream partlyRead = new ByteArrayInputStream(data);
+      int skipped = size / 3;
+      assertEquals(skipped, partlyRead.skip(skipped));
+      assertEquals(size - skipped, ByteStreams.exhaust(partlyRead));
+      assertReleasedAndCleared();
+    }
+  }
+
+  public void testExhaust_clearsBufferWhenSourceThrowsMidRead() throws IOException {
+    byte[] data = randomNonZeroBytes(new Random(12), 100_000);
+    byte[] compressed = gzip(data);
+    GZIPInputStream in =
+        new GZIPInputStream(
+            new FilterInputStreamThatFailsAfter(
+                new ByteArrayInputStream(compressed), compressed.length / 2),
+            512);
+    assertThrows(IOException.class, () -> ByteStreams.exhaust(in));
+    assertReleasedAndCleared();
+  }
+
+  public void testContentEquals_matchesReference() throws IOException {
+    Random random = new Random(13);
+    for (int size : interestingSizes(random)) {
+      byte[] data = randomNonZeroBytes(random, size);
+      byte[] copy = data.clone();
+      assertTrue(ByteSource.wrap(data).contentEquals(ByteSource.wrap(copy)));
+      assertReleasedAndCleared();
+      assertCacheState();
+      for (int position : new int[] {0, size / 2, size - 1, SIZE - 1, SIZE, SIZE + 1}) {
+        if (position < 0 || position >= size) {
+          continue;
+        }
+        byte[] different = data.clone();
+        different[position]++;
+        assertFalse(
+            "size " + size + ", position " + position,
+            ByteSource.wrap(data).contentEquals(ByteSource.wrap(different)));
+        assertReleasedAndCleared();
+      }
+      if (size > 0) {
+        byte[] shorter = Arrays.copyOf(data, size - 1);
+        assertFalse(ByteSource.wrap(data).contentEquals(ByteSource.wrap(shorter)));
+        assertFalse(ByteSource.wrap(shorter).contentEquals(ByteSource.wrap(data)));
+        assertReleasedAndCleared();
+      }
+      File file = tempFile(data);
+      assertTrue(Files.asByteSource(file).contentEquals(ByteSource.wrap(data)));
+      assertReleasedAndCleared();
+    }
+  }
+
+  public void testContentEquals_untrustedSourcesNeverSeeCachedBuffer() throws IOException {
+    byte[] data = randomNonZeroBytes(new Random(14), 3 * SIZE + 5);
+    assertTrue(ByteSource.wrap(data).contentEquals(ByteSource.wrap(data.clone())));
+    byte[] cached = TransferBuffer.cachedBufferForTesting();
+    RecordingInputStream recording = new RecordingInputStream(data);
+    ByteSource untrusted =
+        new ByteSource() {
+          @Override
+          public InputStream openStream() {
+            return recording;
+          }
+        };
+    assertTrue(ByteSource.wrap(data).contentEquals(untrusted));
+    assertThat(recording.seen).isNotEmpty();
+    if (cached != null) {
+      assertFalse(recording.seen.contains(cached));
+    }
+    assertReleasedAndCleared();
+  }
+
+  public void testContentEquals_reentrantInsideCopy() throws IOException {
+    byte[] data = randomNonZeroBytes(new Random(15), 3 * SIZE);
+    byte[] inner = randomNonZeroBytes(new Random(16), 2 * SIZE + 3);
+    List<String> failures = new ArrayList<>();
+    CallbackInputStream user =
+        new CallbackInputStream(
+            gzip(data),
+            () -> {
+              if (!ByteSource.wrap(inner).contentEquals(ByteSource.wrap(inner.clone()))) {
+                failures.add("contentEquals");
+              }
+              if (ByteStreams.exhaust(new ByteArrayInputStream(inner)) != inner.length) {
+                failures.add("exhaust");
+              }
+              if (TransferBuffer.isInUseForTesting() != reuseExpected()) {
+                failures.add("outer flag reset by nested call");
+              }
+            });
+    GZIPInputStream in = new GZIPInputStream(user, 64);
+    user.arm();
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertEquals(data.length, ByteStreams.copy(in, out));
+    assertThat(out.toByteArray()).isEqualTo(data);
+    assertTrue(user.ran);
+    assertThat(failures).isEmpty();
+    assertReleasedAndCleared();
+  }
 
   // Unchanged methods keep working
 
