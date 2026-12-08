@@ -344,6 +344,10 @@ public abstract class ByteSource {
    * Checks that the contents of this byte source are equal to the contents of the given byte
    * source.
    *
+   * <p>If the system property {@code guava.io.enable_thread_local_reusable_buffers} is {@code
+   * "true"}, one of the two buffers used for the comparison may be a reused per-thread buffer,
+   * under the conditions described in {@link ByteStreams#copy(InputStream, OutputStream)}.
+   *
    * @throws IOException if an I/O error occurs while reading from this source or {@code other}
    */
   public boolean contentEquals(ByteSource other) throws IOException {

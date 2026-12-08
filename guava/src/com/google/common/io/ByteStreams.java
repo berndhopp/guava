@@ -104,6 +104,19 @@ public final class ByteStreams {
    * <p><b>Java 9 users and later:</b> this method should be treated as deprecated; use the
    * equivalent {@link InputStream#transferTo} method instead.
    *
+   * <p>By default, this method allocates a new 8 KiB buffer on every call. If the system property
+   * {@code guava.io.enable_thread_local_reusable_buffers} is {@code "true"} when Guava's I/O
+   * classes are initialized, a platform thread instead reuses one 8 KiB buffer, held through a
+   * {@link java.lang.ref.SoftReference}, but only when {@code from} is exactly a {@link
+   * ByteArrayInputStream}, {@link FileInputStream}, {@link java.util.zip.GZIPInputStream} or a
+   * stream returned by {@link java.util.zip.ZipFile#getInputStream}, and {@code to} is exactly a
+   * {@link ByteArrayOutputStream}, {@link java.io.FileOutputStream}, {@link #nullOutputStream()} or
+   * {@code OutputStream.nullOutputStream()}. Streams of any other class, including subclasses of
+   * those, get a new buffer as before, so the reused buffer is never passed to code outside the JDK
+   * and Guava. The used part of the reused buffer is cleared before this method returns or throws.
+   * Virtual threads, the first call on each thread, and nested calls on the same thread always get
+   * a new buffer.
+   *
    * @param from the input stream to read from
    * @param to the output stream to write to
    * @return the number of bytes copied
@@ -113,6 +126,12 @@ public final class ByteStreams {
   public static long copy(InputStream from, OutputStream to) throws IOException {
     checkNotNull(from);
     checkNotNull(to);
+    if (TransferBuffer.ENABLED && isTrustedSink(to) && TransferBuffer.isTrustedSource(from)) {
+      byte[] reusable = TransferBuffer.tryAcquire();
+      if (reusable != null) {
+        return copyWithReusableBuffer(from, to, reusable);
+      }
+    }
     byte[] buf = createBuffer();
     long total = 0;
     while (true) {
@@ -124,6 +143,37 @@ public final class ByteStreams {
       total += r;
     }
     return total;
+  }
+
+  /**
+   * Same as the allocating path of {@link #copy(InputStream, OutputStream)}, but with a buffer from
+   * {@link TransferBuffer}. Only call this with trusted streams.
+   */
+  private static long copyWithReusableBuffer(InputStream from, OutputStream to, byte[] buf)
+      throws IOException {
+    // How much of buf may hold data. If read throws, it may have written anywhere in buf.
+    int dirty = buf.length;
+    int maxRead = 0;
+    try {
+      long total = 0;
+      while (true) {
+        int r = from.read(buf);
+        if (r == -1) {
+          break;
+        }
+        maxRead = max(maxRead, r);
+        to.write(buf, 0, r);
+        total += r;
+      }
+      dirty = maxRead;
+      return total;
+    } finally {
+      TransferBuffer.release(buf, dirty);
+    }
+  }
+
+  private static boolean isTrustedSink(OutputStream out) {
+    return out == NULL_OUTPUT_STREAM || TransferBuffer.isTrustedSink(out);
   }
 
   /**
@@ -288,10 +338,21 @@ public final class ByteStreams {
    * Reads and discards data from the given {@code InputStream} until the end of the stream is
    * reached. Returns the total number of bytes read. Does not close the stream.
    *
+   * <p>Like {@link #copy(InputStream, OutputStream)}, this method reuses a per-thread buffer
+   * instead of allocating one only if the system property {@code
+   * guava.io.enable_thread_local_reusable_buffers} is {@code "true"}, the current thread is a
+   * platform thread, and {@code in} is exactly one of the trusted JDK stream types listed there.
+   *
    * @since 20.0
    */
   @CanIgnoreReturnValue
   public static long exhaust(InputStream in) throws IOException {
+    if (TransferBuffer.ENABLED && TransferBuffer.isTrustedSource(in)) {
+      byte[] reusable = TransferBuffer.tryAcquire();
+      if (reusable != null) {
+        return exhaustWithReusableBuffer(in, reusable);
+      }
+    }
     long total = 0;
     long read;
     byte[] buf = createBuffer();
@@ -299,6 +360,24 @@ public final class ByteStreams {
       total += read;
     }
     return total;
+  }
+
+  /** {@link #exhaust} with a buffer from {@link TransferBuffer}, for trusted streams only. */
+  private static long exhaustWithReusableBuffer(InputStream in, byte[] buf) throws IOException {
+    int dirty = buf.length;
+    int maxRead = 0;
+    try {
+      long total = 0;
+      int read;
+      while ((read = in.read(buf)) != -1) {
+        maxRead = max(maxRead, read);
+        total += read;
+      }
+      dirty = maxRead;
+      return total;
+    } finally {
+      TransferBuffer.release(buf, dirty);
+    }
   }
 
   /**
@@ -970,6 +1049,14 @@ public final class ByteStreams {
 
   /** Compares the contents of the two {@link InputStream}s for equality. */
   static boolean contentsEqual(InputStream in1, InputStream in2) throws IOException {
+    if (TransferBuffer.ENABLED
+        && TransferBuffer.isTrustedSource(in1)
+        && TransferBuffer.isTrustedSource(in2)) {
+      byte[] reusable = TransferBuffer.tryAcquire();
+      if (reusable != null) {
+        return contentsEqualWithReusableBuffer(in1, in2, reusable);
+      }
+    }
     byte[] buf1 = createBuffer();
     byte[] buf2 = createBuffer();
     while (true) {
@@ -980,6 +1067,33 @@ public final class ByteStreams {
       } else if (read1 != BUFFER_SIZE) {
         return true;
       }
+    }
+  }
+
+  /**
+   * {@link #contentsEqual} with the first buffer from {@link TransferBuffer}, for trusted streams
+   * only. The second buffer is always new: the per-thread cache holds a single buffer.
+   */
+  private static boolean contentsEqualWithReusableBuffer(
+      InputStream in1, InputStream in2, byte[] buf1) throws IOException {
+    byte[] buf2 = createBuffer();
+    int dirty = buf1.length;
+    int maxRead = 0;
+    try {
+      while (true) {
+        int read1 = read(in1, buf1, 0, BUFFER_SIZE);
+        maxRead = max(maxRead, read1);
+        int read2 = read(in2, buf2, 0, BUFFER_SIZE);
+        if (read1 != read2 || !arraysEqual(buf1, buf2, read1)) {
+          dirty = maxRead;
+          return false;
+        } else if (read1 != BUFFER_SIZE) {
+          dirty = maxRead;
+          return true;
+        }
+      }
+    } finally {
+      TransferBuffer.release(buf1, dirty);
     }
   }
 
