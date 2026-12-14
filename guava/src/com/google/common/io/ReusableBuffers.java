@@ -132,7 +132,8 @@ final class ReusableBuffers {
 
   private static boolean readEnabledProperty() {
     try {
-      return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY));
+      // TEST ONLY, not for upstream: default to enabled so CI runs every test with reuse on.
+      return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
     } catch (SecurityException e) {
       return false;
     }
