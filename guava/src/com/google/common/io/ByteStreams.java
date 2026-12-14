@@ -113,17 +113,21 @@ public final class ByteStreams {
   public static long copy(InputStream from, OutputStream to) throws IOException {
     checkNotNull(from);
     checkNotNull(to);
-    byte[] buf = createBuffer();
-    long total = 0;
-    while (true) {
-      int r = from.read(buf);
-      if (r == -1) {
-        break;
+    byte[] buf = ReusableBuffers.acquire();
+    try {
+      long total = 0;
+      while (true) {
+        int r = from.read(buf);
+        if (r == -1) {
+          break;
+        }
+        to.write(buf, 0, r);
+        total += r;
       }
-      to.write(buf, 0, r);
-      total += r;
+      return total;
+    } finally {
+      ReusableBuffers.release(buf);
     }
-    return total;
   }
 
   /**
@@ -153,16 +157,21 @@ public final class ByteStreams {
       return position - oldPosition;
     }
 
-    ByteBuffer buf = ByteBuffer.wrap(createBuffer());
-    long total = 0;
-    while (from.read(buf) != -1) {
-      Java8Compatibility.flip(buf);
-      while (buf.hasRemaining()) {
-        total += to.write(buf);
+    byte[] array = ReusableBuffers.acquire();
+    try {
+      ByteBuffer buf = ByteBuffer.wrap(array);
+      long total = 0;
+      while (from.read(buf) != -1) {
+        Java8Compatibility.flip(buf);
+        while (buf.hasRemaining()) {
+          total += to.write(buf);
+        }
+        Java8Compatibility.clear(buf);
       }
-      Java8Compatibility.clear(buf);
+      return total;
+    } finally {
+      ReusableBuffers.release(array);
     }
-    return total;
   }
 
   /** Max array length on JVM. */
@@ -292,13 +301,17 @@ public final class ByteStreams {
    */
   @CanIgnoreReturnValue
   public static long exhaust(InputStream in) throws IOException {
-    long total = 0;
-    long read;
-    byte[] buf = createBuffer();
-    while ((read = in.read(buf)) != -1) {
-      total += read;
+    byte[] buf = ReusableBuffers.acquire();
+    try {
+      long total = 0;
+      long read;
+      while ((read = in.read(buf)) != -1) {
+        total += read;
+      }
+      return total;
+    } finally {
+      ReusableBuffers.release(buf);
     }
-    return total;
   }
 
   /**
@@ -915,12 +928,16 @@ public final class ByteStreams {
     checkNotNull(input);
     checkNotNull(processor);
 
-    byte[] buf = createBuffer();
-    int read;
-    do {
-      read = input.read(buf);
-    } while (read != -1 && processor.processBytes(buf, 0, read));
-    return processor.getResult();
+    byte[] buf = ReusableBuffers.acquire();
+    try {
+      int read;
+      do {
+        read = input.read(buf);
+      } while (read != -1 && processor.processBytes(buf, 0, read));
+      return processor.getResult();
+    } finally {
+      ReusableBuffers.release(buf);
+    }
   }
 
   /**
@@ -970,16 +987,21 @@ public final class ByteStreams {
 
   /** Compares the contents of the two {@link InputStream}s for equality. */
   static boolean contentsEqual(InputStream in1, InputStream in2) throws IOException {
-    byte[] buf1 = createBuffer();
-    byte[] buf2 = createBuffer();
-    while (true) {
-      int read1 = read(in1, buf1, 0, BUFFER_SIZE);
-      int read2 = read(in2, buf2, 0, BUFFER_SIZE);
-      if (read1 != read2 || !arraysEqual(buf1, buf2, read1)) {
-        return false;
-      } else if (read1 != BUFFER_SIZE) {
-        return true;
+    byte[] buf1 = ReusableBuffers.acquire();
+    byte[] buf2 = ReusableBuffers.acquire();
+    try {
+      while (true) {
+        int read1 = read(in1, buf1, 0, BUFFER_SIZE);
+        int read2 = read(in2, buf2, 0, BUFFER_SIZE);
+        if (read1 != read2 || !arraysEqual(buf1, buf2, read1)) {
+          return false;
+        } else if (read1 != BUFFER_SIZE) {
+          return true;
+        }
       }
+    } finally {
+      ReusableBuffers.release(buf2);
+      ReusableBuffers.release(buf1);
     }
   }
 
